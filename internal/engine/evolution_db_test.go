@@ -1,0 +1,427 @@
+package engine_test
+
+// Evolution-with-data: schema admission classifies
+// the definition diff against the stored definition and refuses every
+// NARROWING class with the live-row count, while additive changes admit
+// freely and renamedFrom is admitted, stored and round-tripped as reserved.
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/geoah/substrate/internal/substrate"
+	"github.com/geoah/substrate/internal/vocabulary"
+)
+
+const evoAuthority = "evo.example.substrate.reamde.dev"
+
+// evoBaseProps is the base gizmo declaration the narrowing subtests diff
+// against: a plain string, an enum, a state machine and an optional string.
+func evoBaseProps() map[string]any {
+	return map[string]any{
+		"size":  map[string]any{"type": "string"},
+		"level": map[string]any{"type": "enum", "values": []any{"low", "high"}},
+		"phase": map[string]any{
+			"type": "state", "states": []any{"open", "done"}, "initial": "open",
+			"transitions": []any{map[string]any{"from": "open", "to": "done"}},
+		},
+		"note": map[string]any{"type": "string"},
+	}
+}
+
+func evoTypeDoc(props map[string]any) map[string]any {
+	return vocabulary.KindManifest(evoAuthority,
+		map[string]any{"singular": "gizmo", "plural": "gizmos"},
+		map[string]any{"properties": props})
+}
+
+func evoApply(t *testing.T, ds substrate.Dataset, props map[string]any) error {
+	t.Helper()
+	_, err := applier(t, ds).ApplyVocabularyDocuments(context.Background(), owner, []map[string]any{
+		vocabulary.AuthorityManifest(evoAuthority, 0),
+		evoTypeDoc(props),
+	})
+	return err
+}
+
+// wantNarrowingGuard asserts a refused apply: a guard error naming the class
+// and carrying the live-row count.
+func wantNarrowingGuard(t *testing.T, err error, fragments ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("a narrowing change with stranded live rows must refuse")
+	}
+	wantErr(t, err, substrate.ErrGuard, "narrowing diff")
+	for _, f := range fragments {
+		if !strings.Contains(err.Error(), f) {
+			t.Fatalf("guard must name %q, got: %v", f, err)
+		}
+	}
+}
+
+func TestSchemaEvolutionNarrowingRefused(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, ds := newDataset(t)
+	if err := evoApply(t, ds, evoBaseProps()); err != nil {
+		t.Fatalf("install base type: %v", err)
+	}
+	// One live row that every narrowing below would strand: it carries size
+	// and level, occupies the done state, and lacks note.
+	gizmo := mustPut(t, ds, owner, substrate.PutInput{
+		Kind: evoAuthority + "/gizmo",
+		Properties: map[string]any{
+			"size": "big", "level": "high", "phase": "done",
+		},
+	})
+
+	t.Run("property dropped", func(t *testing.T) {
+		props := evoBaseProps()
+		delete(props, "size")
+		wantNarrowingGuard(t, evoApply(t, ds, props),
+			`property "size" dropped`, "1 live records")
+	})
+
+	t.Run("property renamed via renamedFrom is still refused", func(t *testing.T) {
+		props := evoBaseProps()
+		delete(props, "size")
+		props["dimensions"] = map[string]any{"type": "string", "renamedFrom": "size"}
+		wantNarrowingGuard(t, evoApply(t, ds, props),
+			`renamed to "dimensions"`, "reserved and not yet acted on", "1 live records")
+	})
+
+	t.Run("kind changed", func(t *testing.T) {
+		props := evoBaseProps()
+		props["size"] = map[string]any{"type": "int"}
+		wantNarrowingGuard(t, evoApply(t, ds, props),
+			`property "size" changes kind string → int`, "1 live records")
+	})
+
+	t.Run("string retyped to enum missing the held value", func(t *testing.T) {
+		props := evoBaseProps()
+		props["size"] = map[string]any{"type": "enum", "values": []any{"small"}}
+		wantNarrowingGuard(t, evoApply(t, ds, props),
+			`property "size" changes kind string → enum`, `a value outside "small"`, "1 live records")
+	})
+
+	t.Run("repeated flip is a kind change", func(t *testing.T) {
+		props := evoBaseProps()
+		props["size"] = map[string]any{"type": "string", "repeated": true}
+		wantNarrowingGuard(t, evoApply(t, ds, props),
+			`changes kind string → repeated string`, "1 live records")
+	})
+
+	t.Run("enum value removed", func(t *testing.T) {
+		props := evoBaseProps()
+		props["level"] = map[string]any{"type": "enum", "values": []any{"low"}}
+		wantNarrowingGuard(t, evoApply(t, ds, props),
+			`property "level" removes value(s) "high"`, "1 live records")
+	})
+
+	t.Run("state removed", func(t *testing.T) {
+		props := evoBaseProps()
+		props["phase"] = map[string]any{
+			"type": "state", "states": []any{"open"}, "initial": "open",
+			"transitions": []any{},
+		}
+		wantNarrowingGuard(t, evoApply(t, ds, props),
+			`state property "phase" removes state(s) "done"`, "1 live records")
+	})
+
+	t.Run("state property turned scalar", func(t *testing.T) {
+		props := evoBaseProps()
+		props["phase"] = map[string]any{"type": "string"}
+		wantNarrowingGuard(t, evoApply(t, ds, props),
+			`property "phase" changes kind`, "1 live records")
+	})
+
+	t.Run("required added", func(t *testing.T) {
+		props := evoBaseProps()
+		props["note"] = map[string]any{"type": "string", "required": true}
+		wantNarrowingGuard(t, evoApply(t, ds, props),
+			`property "note" becomes required`, "1 live records")
+	})
+
+	t.Run("the count is real", func(t *testing.T) {
+		mustPut(t, ds, owner, substrate.PutInput{
+			Kind:       evoAuthority + "/gizmo",
+			Properties: map[string]any{"size": "small"},
+		})
+		props := evoBaseProps()
+		delete(props, "size")
+		wantNarrowingGuard(t, evoApply(t, ds, props), "2 live records")
+	})
+
+	// Nothing above landed: the stored definition is still the base.
+	ty, err := ds.Get(ctx, "core.substrate.reamde.dev/kind", evoAuthority+"/gizmo")
+	if err != nil {
+		t.Fatalf("read stored type: %v", err)
+	}
+	declared := ty.Properties["properties"]
+	if declared == nil {
+		t.Fatal("the stored declaration carries no properties")
+	}
+	if !strings.Contains(fmt.Sprint(declared), "size") {
+		t.Fatalf("failed applies must leave the stored declaration alone: %v", declared)
+	}
+	_ = gizmo
+}
+
+func TestSchemaEvolutionAdditiveAdmits(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, ds := newDataset(t)
+	if err := evoApply(t, ds, evoBaseProps()); err != nil {
+		t.Fatalf("install base type: %v", err)
+	}
+	mustPut(t, ds, owner, substrate.PutInput{
+		Kind:       evoAuthority + "/gizmo",
+		Properties: map[string]any{"size": "big", "level": "high", "phase": "done"},
+	})
+
+	// Removing an enum value NO live row holds admits: the guard counts, it
+	// does not blanket-refuse the class.
+	props := evoBaseProps()
+	props["level"] = map[string]any{"type": "enum", "values": []any{"high"}}
+	if err := evoApply(t, ds, props); err != nil {
+		t.Fatalf("removing an unheld enum value must admit: %v", err)
+	}
+
+	// Purely additive: a new optional property, a returned enum value, a new
+	// state with its transition, a new type version of nothing else.
+	props["weight"] = map[string]any{"type": "float"}
+	props["level"] = map[string]any{"type": "enum", "values": []any{"high", "low", "mid"}}
+	props["phase"] = map[string]any{
+		"type": "state", "states": []any{"open", "done", "archived"}, "initial": "open",
+		"transitions": []any{
+			map[string]any{"from": "open", "to": "done"},
+			map[string]any{"from": "done", "to": "archived"},
+		},
+	}
+	if err := evoApply(t, ds, props); err != nil {
+		t.Fatalf("an additive change must admit: %v", err)
+	}
+	// The widened declaration is live: the new property takes values.
+	mustPut(t, ds, owner, substrate.PutInput{
+		Kind:       evoAuthority + "/gizmo",
+		Properties: map[string]any{"weight": 1.5, "level": "mid"},
+	})
+
+	// Dropping the property after nulling it on every row admits: the guard
+	// is refuse-while-stranded, not refuse-forever.
+	page, err := ds.List(ctx, substrate.Query{Filter: substrate.Filter{Kinds: []string{evoAuthority + "/gizmo"}}, First: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range page.Records {
+		mustPatch(t, ds, owner, e.Kind, e.ID, substrate.PatchInput{Properties: map[string]any{"size": nil}})
+	}
+	delete(props, "size")
+	if err := evoApply(t, ds, props); err != nil {
+		t.Fatalf("dropping a property no live row carries must admit: %v", err)
+	}
+}
+
+// A string property retyped to enum follows the VALUES, not the presence: it
+// lands when every stored value is in the declared set (the runtime kinds'
+// status/mode/role sets were engine-held long before they were declared),
+// refuses naming the count when one is not, and once landed the set refuses
+// at the write.
+func TestSchemaEvolutionStringToEnumFollowsTheValues(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, ds := newDataset(t)
+	if err := evoApply(t, ds, evoBaseProps()); err != nil {
+		t.Fatalf("install base type: %v", err)
+	}
+	mustPut(t, ds, owner, substrate.PutInput{
+		Kind:       evoAuthority + "/gizmo",
+		Properties: map[string]any{"size": "big"},
+	})
+
+	// The set covers every stored value: the retype lands.
+	props := evoBaseProps()
+	props["size"] = map[string]any{"type": "enum", "values": []any{"big", "small"}}
+	if err := evoApply(t, ds, props); err != nil {
+		t.Fatalf("a string → enum retype every stored value satisfies must admit: %v", err)
+	}
+
+	// The payoff: the closed set now refuses at the write.
+	if _, err := ds.Put(ctx, owner, substrate.PutInput{
+		Kind:       evoAuthority + "/gizmo",
+		Properties: map[string]any{"size": "huge"},
+	}); err == nil {
+		t.Fatal("a value outside the declared enum set must refuse at the write")
+	}
+	mustPut(t, ds, owner, substrate.PutInput{
+		Kind:       evoAuthority + "/gizmo",
+		Properties: map[string]any{"size": "small"},
+	})
+}
+
+// The reserved keys of issue 110 travel the same road renamedFrom does: through
+// admission, into the stored declaration row, and back out of it when a later
+// write rebuilds the candidate registry from rows. The edge block is the one
+// that could not be taken on faith: core's own `kind` declaration types
+// `edges` field by field, so a row carrying an undeclared one is refused.
+func TestSchemaEvolutionReservedKeysRoundTrip(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, ds := newDataset(t)
+	props := evoBaseProps()
+	props["serial"] = map[string]any{"type": "string", "unique": true}
+	props["note"] = map[string]any{"type": "string", "deprecated": true}
+	props["level"] = map[string]any{"type": "enum", "values": []any{
+		"low", map[string]any{"value": "high", "deprecated": true},
+	}}
+	edges := map[string]any{
+		"author": map[string]any{
+			"to": "any", "properties": map[string]any{
+				"order": map[string]any{"type": "int"},
+				"since": map[string]any{"type": "datetime", "deprecated": true},
+				"role": map[string]any{"type": "enum", "values": []any{
+					map[string]any{"value": "writer"},
+					map[string]any{"value": "editor"},
+				}},
+			},
+		},
+		"predecessor": map[string]any{"to": "any", "deprecated": true},
+	}
+	apply := func() error {
+		_, err := applier(t, ds).ApplyVocabularyDocuments(ctx, owner, []map[string]any{
+			vocabulary.AuthorityManifest(evoAuthority, 0),
+			vocabulary.KindManifest(evoAuthority,
+				map[string]any{"singular": "gizmo", "plural": "gizmos"},
+				map[string]any{"properties": props, "edges": edges}),
+		})
+		return err
+	}
+	if err := apply(); err != nil {
+		t.Fatalf("the reserved keys must be admitted: %v", err)
+	}
+
+	assertStored := func(when string) {
+		t.Helper()
+		ty, err := ds.Get(ctx, "core.substrate.reamde.dev/kind", evoAuthority+"/gizmo")
+		if err != nil {
+			t.Fatalf("%s: read stored type: %v", when, err)
+		}
+		stored, _ := ty.Properties["properties"].(map[string]any)
+		serial, _ := stored["serial"].(map[string]any)
+		if got, _ := serial["unique"].(bool); !got {
+			t.Errorf("%s: stored unique = %v", when, serial["unique"])
+		}
+		note, _ := stored["note"].(map[string]any)
+		if got, _ := note["deprecated"].(bool); !got {
+			t.Errorf("%s: stored deprecated = %v", when, note["deprecated"])
+		}
+		level, _ := stored["level"].(map[string]any)
+		values, _ := level["values"].([]any)
+		if len(values) != 2 {
+			t.Fatalf("%s: stored enum values = %v", when, level["values"])
+		}
+		high, _ := values[1].(map[string]any)
+		if got, _ := high["deprecated"].(bool); !got {
+			t.Errorf("%s: stored enum value deprecated = %v", when, values[1])
+		}
+		se, _ := ty.Properties["edges"].(map[string]any)
+		author, _ := se["author"].(map[string]any)
+		edgeProps, _ := author["properties"].(map[string]any)
+		order, _ := edgeProps["order"].(map[string]any)
+		if got, _ := order["type"].(string); got != "int" {
+			t.Errorf("%s: stored edge property = %v", when, edgeProps["order"])
+		}
+		role, _ := edgeProps["role"].(map[string]any)
+		roleValues, _ := role["values"].([]any)
+		if len(roleValues) != 2 {
+			t.Fatalf("%s: stored edge enum values = %v", when, role["values"])
+		}
+		writer, _ := roleValues[0].(map[string]any)
+		if got, _ := writer["value"].(string); got != "writer" {
+			t.Errorf("%s: stored edge enum value = %v", when, roleValues[0])
+		}
+		pre, _ := se["predecessor"].(map[string]any)
+		if got, _ := pre["deprecated"].(bool); !got {
+			t.Errorf("%s: stored edge deprecated = %v", when, pre["deprecated"])
+		}
+	}
+	assertStored("after apply")
+
+	version := func(when string) int64 {
+		t.Helper()
+		ty, err := ds.Get(ctx, "core.substrate.reamde.dev/kind", evoAuthority+"/gizmo")
+		if err != nil {
+			t.Fatalf("%s: read stored type: %v", when, err)
+		}
+		v, _ := vocabulary.VersionValue(ty.Properties["version"])
+		return v
+	}
+	first := version("after apply")
+
+	// Applying the SAME document again is not a change. It would be one if the
+	// loader rewrote any part of the block on its way into the row, because the
+	// bump compares the authored document against the stored one: the version
+	// would climb on every apply and every repository would see an upgrade that
+	// changed nothing.
+	if err := apply(); err != nil {
+		t.Fatalf("re-apply of the identical document: %v", err)
+	}
+	if got := version("after an identical re-apply"); got != first {
+		t.Fatalf("an identical re-apply bumped the version %d → %d", first, got)
+	}
+
+	// Nothing enforces `unique` yet, and a repository that believed otherwise
+	// would be storing rows it cannot keep: two records, one serial.
+	for _, id := range []string{"one", "two"} {
+		mustPut(t, ds, owner, substrate.PutInput{
+			Kind: evoAuthority + "/gizmo", ID: id,
+			Properties: map[string]any{"serial": "SN-1"},
+		})
+	}
+
+	// A later write rebuilds the candidate FROM the stored rows, so every
+	// reserved key has to survive rowDocument and re-admission.
+	props["extra"] = map[string]any{"type": "string"}
+	if err := apply(); err != nil {
+		t.Fatalf("re-apply over the stored reserved keys: %v", err)
+	}
+	assertStored("after rebuild from rows")
+}
+
+func TestSchemaEvolutionRenamedFromRoundTrips(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, ds := newDataset(t)
+	props := evoBaseProps()
+	// A brand-new property declaring its previous name: admitted (nothing is
+	// stranded — no row ever carried "nickname") and stored as reserved.
+	props["alias"] = map[string]any{"type": "string", "renamedFrom": "nickname"}
+	if err := evoApply(t, ds, props); err != nil {
+		t.Fatalf("renamedFrom must be admitted: %v", err)
+	}
+
+	assertStored := func(when string) {
+		t.Helper()
+		ty, err := ds.Get(ctx, "core.substrate.reamde.dev/kind", evoAuthority+"/gizmo")
+		if err != nil {
+			t.Fatalf("%s: read stored type: %v", when, err)
+		}
+		p, _ := ty.Properties["properties"].(map[string]any)
+		alias, _ := p["alias"].(map[string]any)
+		if got, _ := alias["renamedFrom"].(string); got != "nickname" {
+			t.Fatalf("%s: stored renamedFrom = %q, want nickname", when, got)
+		}
+	}
+	assertStored("after apply")
+
+	// A later write to the same authority rebuilds the candidate FROM the stored
+	// rows: the reserved key must survive the round trip through rowDocument
+	// and re-admission.
+	props["extra"] = map[string]any{"type": "string"}
+	if err := evoApply(t, ds, props); err != nil {
+		t.Fatalf("re-apply over stored renamedFrom: %v", err)
+	}
+	assertStored("after rebuild from rows")
+}

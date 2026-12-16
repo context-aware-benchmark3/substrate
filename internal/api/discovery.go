@@ -1,0 +1,262 @@
+package api
+
+import (
+	"net/http"
+
+	"github.com/geoah/substrate/internal/build"
+	"github.com/geoah/substrate/internal/substrate"
+)
+
+// Discovery: GET /.well-known/substrate/server.json answers what this
+// deployment serves so a client adapts to what is present WITHOUT
+// probing for 501s. It is unversioned, unauthenticated, and touches no
+// repository — the same class of endpoint as /healthz — and its well-known
+// path is what lets an outside system tell whether a domain is a substrate
+// at all before it speaks the rest of the contract.
+
+// discoveryDoc is the GET /.well-known/substrate/server.json body.
+type discoveryDoc struct {
+	// Versions are the served API prefixes: the primary v1 plus the sunset
+	// alias marked deprecated with its replacement.
+	Versions []apiVersionInfo `json:"versions"`
+	// Server names the running build.
+	Server serverInfo `json:"server"`
+	// Vocabulary reports the binary's max schema dialect. The per-repository
+	// STORED dialect is not on the wire anywhere: it lives in each
+	// repository's own `vocabulary_dialect` row, and this endpoint opens none.
+	Vocabulary vocabularyInfo `json:"vocabulary"`
+	// Changelog carries the retention horizon: the oldest resumable seq
+	// (0 today; ruling A4).
+	Changelog changelogInfo `json:"changelog"`
+	// Features is the feature list a client reads instead of feature-probing.
+	Features []featureInfo `json:"features"`
+	// Grammar is how this deployment spells a kind and a record reference —
+	// the one thing a client must agree with the substrate about before it can
+	// address anything.
+	Grammar grammarInfo `json:"grammar"`
+	// Endpoints are the doors that sit BESIDE the versioned API, outside every
+	// version prefix. There is no repository segment
+	// anywhere: the token implies the repository.
+	Endpoints endpointsInfo `json:"endpoints"`
+	// Registration is what the register door ASKS FOR and WHETHER it is even
+	// open, which a client cannot infer from the paths alone.
+	Registration registrationInfo `json:"registration"`
+}
+
+// registrationInfo is the register door's shape. It states a requirement,
+// never a verdict: what a caller must present, decided by configuration,
+// with no repository opened and nothing about any user in it.
+type registrationInfo struct {
+	// Open is false only on a deployment with no invite code configured — the
+	// register endpoints answer `unsupported` either way, this just lets a
+	// client say so before trying.
+	Open bool `json:"open"`
+	// TOTPRequired is false only on a deployment that booted with
+	// SUBSTRATE_INSECURE_DISABLE_TOTP — a local one. A client reads it to
+	// stop asking for a code nothing checks; it is not permission to skip
+	// anything, because the service refuses on its own terms either way.
+	TOTPRequired bool `json:"totpRequired"`
+}
+
+// grammarInfo states the kind grammar in the form a client can check against.
+type grammarInfo struct {
+	// Kind is "<authority>/<name>" for a published kind, "<name>" for a
+	// repository-local one. There is no `local/` prefix.
+	Kind string `json:"kind"`
+	// Record is a record reference: the kind reference, then the id.
+	Record string `json:"record"`
+	// Collection is the REST collection path under a version prefix: an
+	// authority segment and a plural, or just the plural for a bare kind.
+	Collection string `json:"collection"`
+	// Actors is the closed actor domain. The first three are
+	// the doors a request may name in X-Substrate-Actor; the rest are the
+	// substrate's own writing hands and are refused on that header.
+	Actors []string `json:"actors"`
+}
+
+type endpointsInfo struct {
+	Register string `json:"register"`
+	Login    string `json:"login"`
+	Tokens   string `json:"tokens"`
+	Password string `json:"password"`
+	TOTP     string `json:"totp"`
+}
+
+type apiVersionInfo struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"` // "served" | "deprecated"
+	ReplacedBy string `json:"replacedBy,omitempty"`
+}
+
+// serverInfo names the running build. Both fields come from internal/build,
+// which is where a release stamps them; neither is configurable, and a
+// deployment that reports "dev" was not cut from one.
+type serverInfo struct {
+	Version string `json:"version"`
+	Build   string `json:"build,omitempty"`
+}
+
+type vocabularyInfo struct {
+	MaxDialect int    `json:"maxDialect"`
+	Note       string `json:"note"`
+}
+
+type changelogInfo struct {
+	Horizon int64 `json:"horizon"`
+}
+
+// featureInfo names one feature, how far its shape has settled, and WHICH
+// surfaces serve it. Stability is one of substrate.StabilityAlpha,
+// StabilityBeta or StabilityStable, and it describes CHANGE, not quality:
+// everything listed is served today.
+//
+// The two surfaces are not equivalent: REST is the v1 contract, GraphQL is the
+// per-repository projection over the same records (decision 0022), so a feature
+// only one of them serves has to say so here. Surfaces is never empty.
+//
+// Surfaces are about the feature's OWN operations, never about its records: a
+// trigger and a blob manifest are ordinary records, readable through
+// `records`/`record` on both surfaces whatever this list says. What
+// `["rest"]` means is that the feature's verbs (a replay, an install, a
+// function call, a blob's bytes) have REST paths and no GraphQL field.
+type featureInfo struct {
+	Name      string   `json:"name"`
+	Stability string   `json:"stability"`
+	Surfaces  []string `json:"surfaces"`
+}
+
+// The request surfaces a feature can be served on. A client reads them off
+// discovery instead of trying a route to see whether it exists.
+const (
+	surfaceREST    = "rest"
+	surfaceGraphQL = "graphql"
+)
+
+// featureEmbeddings is the one entry a deployment may lack for a reason that
+// is not a seam: the embedder is configuration, not a method set.
+const featureEmbeddings = "embeddings"
+
+// embeddingsEnabled asks the service whether it can embed at all, through
+// substrate.EmbeddingsReporter: the seam is asserted at runtime like the
+// dataset seams, so Service stays frozen and discovery carries no second copy
+// of a wiring a host could forget to set. A service that does not implement it
+// reports no embeddings, which is the safe answer.
+func (h *handler) embeddingsEnabled() bool {
+	ops, ok := h.svc.(substrate.EmbeddingsReporter)
+	return ok && ops.EmbeddingsEnabled()
+}
+
+// getDiscovery serves GET /.well-known/substrate/server.json. No auth, no DB.
+func (h *handler) getDiscovery(w http.ResponseWriter, _ *http.Request) {
+	doc := discoveryDoc{
+		Versions: []apiVersionInfo{{Name: APIVersion, Status: "served"}},
+		Server:   serverInfo{Version: build.Version(), Build: build.Commit()},
+		Vocabulary: vocabularyInfo{
+			MaxDialect: h.maxDialect,
+			Note:       "binary maximum; the stored dialect is per-repository, in that repository's own vocabulary_dialect row, and is not served",
+		},
+		Changelog: changelogInfo{Horizon: retentionHorizon()},
+		Features:  h.features(),
+		Grammar: grammarInfo{
+			Kind:       "<authority>/<name> | <name>",
+			Record:     "<authority>/<kind>/<id> | <kind>/<id>",
+			Collection: "/api/" + APIVersion + "/{authority}/{plural}[/{id}] | /api/" + APIVersion + "/{plural}[/{id}]",
+			Actors: []string{
+				string(substrate.ActorAPI), string(substrate.ActorConsole), string(substrate.ActorCLI),
+				substrate.BundleActorPrefix + "<authority>",
+				substrate.FunctionActorPrefix + "<authority>:<name>",
+				substrate.AgentActorPrefix + "<authority>:<name>",
+				string(substrate.ActorSystem),
+			},
+		},
+		Endpoints: endpointsInfo{
+			Register: "/register", Login: "/login", Tokens: "/tokens",
+			Password: "/password", TOTP: "/totp",
+		},
+		Registration: registrationInfo{
+			Open:         h.inviteCode != "",
+			TOTPRequired: !h.totpDisabled,
+		},
+	}
+	writeJSON(w, http.StatusOK, doc)
+}
+
+// features asks the service which seams its datasets satisfy
+// (substrate.SeamReporter) and lists what those serve. A service that does not
+// report them lists only what substrate.Dataset itself guarantees: guessing at
+// an extension would send a client to a 501, while hiding a core read would
+// hide a capability that works.
+func (h *handler) features() []featureInfo {
+	var seams substrate.Dataset
+	if reporter, ok := h.svc.(substrate.SeamReporter); ok {
+		seams = reporter.DatasetSeams()
+	}
+	return features(seams, h.embeddingsEnabled())
+}
+
+// features derives the capability list from the extension interfaces a dataset
+// of this deployment satisfies, so an entry cannot outlive the endpoints it
+// stands for: the handler type-asserts the same interface per request before
+// it serves any of these verbs, and a seam that goes away takes its feature
+// off this list instead of leaving it advertised over a 501. A feature served
+// by more than one seam names them all, because a client reads one entry and
+// gets every route behind it.
+//
+// Each stability is stamped against the tickets still to land on that surface,
+// and `stable` means frozen for v1 (see substrate.StabilityStable). None of
+// these is: #202 drops the plural from every collection segment and reserves a
+// segment for verbs, which moves every path below, and carries the v1 surface
+// reduction, which decides which of them survive at all.
+//
+// Each entry's surfaces are the doors that actually exist today. Search and
+// embeddings are the two the REST surface does not serve: REST filters
+// (`?filter=`), the GraphQL `search(q, mode, kinds, k)` query ranks, and
+// embeddings reach a caller only as that query's semantic arm. The changefeed
+// is read on both. Everything else is a set of REST verbs with no GraphQL
+// field.
+func features(seams substrate.Dataset, embeddings bool) []featureInfo {
+	out := make([]featureInfo, 0, 8)
+	add := func(present bool, name, stability string, surfaces []string) {
+		if present {
+			out = append(out, featureInfo{Name: name, Stability: stability, Surfaces: surfaces})
+		}
+	}
+	// One seam serves both: AutomationOps carries the trigger verbs and
+	// CallFunction.
+	_, automation := seams.(substrate.AutomationOps)
+	add(automation, "triggers", substrate.StabilityBeta, []string{surfaceREST})
+	add(automation, "functions", substrate.StabilityBeta, []string{surfaceREST})
+	// The bundle surface spans two seams: BundleOps serves the lifecycle verbs
+	// and BundleInstaller serves catalog install, which fails outright without
+	// it. BundleUpgradePlanner is NOT required: a dataset that cannot plan an
+	// upgrade answers a nil preview by design (internal/catalog), and the rest
+	// of the surface still works.
+	_, bundles := seams.(substrate.BundleOps)
+	_, installer := seams.(substrate.BundleInstaller)
+	add(bundles && installer, "bundles", substrate.StabilityBeta, []string{surfaceREST})
+	// Blobs are beta for a second reason beside the path: #97 moves the bytes
+	// out of the `blobs.bytes` column into a byte store, which reopens the
+	// 64 MiB cap and the missing range read that the wire currently implies.
+	_, blobs := seams.(substrate.BlobStore)
+	add(blobs, "blobs", substrate.StabilityBeta, []string{surfaceREST})
+	// The changefeed is the one feature both surfaces read: REST pages it
+	// (`GET …/changes?before=`), resumes it forward (`?from=`) and tails it
+	// (`?watch=1`), GraphQL resumes it forward
+	// (`changelog(from, filter, first)`) but streams nothing, because there is
+	// no subscription.
+	_, changefeed := seams.(substrate.ChangeFeedOps)
+	add(changefeed, "changefeed", substrate.StabilityBeta, []string{surfaceREST, surfaceGraphQL})
+	// Search is not an extension: Search is on the frozen Dataset core, so
+	// every dataset serves it and it is listed unconditionally. What it is NOT
+	// is frozen, because the only door to it is the GraphQL schema, which is
+	// generated per repository from that repository's kinds
+	// (docs/graphql-and-search.md).
+	add(true, "search", substrate.StabilityBeta, []string{surfaceGraphQL})
+	// Embeddings are alpha: no route serves them directly, they reach a caller
+	// only as the semantic arm of that same query, and the vector width is a
+	// constant in the engine (vectorDim) that no declaration can move.
+	add(embeddings, featureEmbeddings, substrate.StabilityAlpha, []string{surfaceGraphQL})
+	_, agents := seams.(substrate.AgentOps)
+	add(agents, substrate.FeatureAgents, substrate.AgentStability, []string{surfaceREST})
+	return out
+}

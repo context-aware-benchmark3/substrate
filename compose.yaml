@@ -1,0 +1,89 @@
+# A whole substrate on this machine: `docker compose up`.
+#
+# Every value below has a default that works, so nothing has to be set before
+# the first run. Override any of them in the environment or a .env file.
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-substrate}
+    volumes:
+      - substrate-db:/var/lib/postgresql/data
+    # The substrate waits for this, so `up` never races the first migration.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ${POSTGRES_DB:-substrate}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  substrate:
+    build: .
+    restart: unless-stopped
+    ports:
+      # Bound to localhost by default; set BIND_ADDRESS=0.0.0.0 to expose.
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      # The credential key the entrypoint mints, kept out of the database it
+      # protects. `docker compose down -v` deletes it with the data.
+      - substrate-keys:/keys
+    # A baked-in default key would be publicly known, so it would seal
+    # nothing, and no key at all refuses to boot. The first start mints 32
+    # random bytes (base64, what `openssl rand -base64 32` prints) into the
+    # volume instead; every start after reads them back. The mint SAYS SO,
+    # because a mint on a database that already holds repositories is a
+    # different event from a mint on an empty one: the server then refuses to
+    # boot (it checks the key against the seeds the store carries), and that
+    # line is what tells the operator the keys volume, not the database, is
+    # what they lost. 077 because this file opens every repository.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$${SUBSTRATE_CREDENTIAL_KEY:-}" ]; then
+          if [ ! -s /keys/credential.key ]; then
+            (umask 077; python3 -c 'import base64,os;print(base64.b64encode(os.urandom(32)).decode())' \
+              > /keys/credential.key)
+            echo "substrate: minted a new credential key into /keys/credential.key. Back it up. If this database is not new, stop and restore the original key instead."
+          fi
+          SUBSTRATE_CREDENTIAL_KEY="$$(cat /keys/credential.key)"
+          export SUBSTRATE_CREDENTIAL_KEY
+        fi
+        exec /usr/local/bin/substrate
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-substrate}?sslmode=disable
+      # The one door into a fresh substrate. Registering with this code creates
+      # the user and their repository. The dash (not :-) is deliberate: unset
+      # keeps the laptop default, but set-and-EMPTY passes through as empty,
+      # which closes registration — the right state once the box has its user.
+      # With :- an operator could never close the door from the environment,
+      # because empty would fall back to the known default.
+      SUBSTRATE_INVITE_CODE: ${SUBSTRATE_INVITE_CODE-let-me-in}
+      # Seals stored provider tokens at rest AND the changelog signing seed.
+      # Signing is mandatory, so a host without a key refuses to boot. Unset,
+      # the entrypoint mints one into the keys volume; set it here to pin
+      # your own, but only ever the SAME key this database was written under:
+      # a different one is refused at boot, because nothing here can be
+      # re-keyed. Back it up. Key rotation is not built.
+      SUBSTRATE_CREDENTIAL_KEY: ${SUBSTRATE_CREDENTIAL_KEY:-}
+      # The one redirect URI every OAuth provider app registers. Unset, the
+      # host OAuth facility refuses to start a flow, so no connector bundle
+      # can connect an account.
+      SUBSTRATE_OAUTH_CALLBACK_URL: ${SUBSTRATE_OAUTH_CALLBACK_URL:-}
+      # Signs OAuth flow state. Unset mints a random key per boot, with a
+      # warning: consent flows in flight break on every restart.
+      SUBSTRATE_OAUTH_STATE_KEY: ${SUBSTRATE_OAUTH_STATE_KEY:-}
+      # There is no LLM configuration here. Completions and embeddings are
+      # bought through a repository's own `llmprovider` records, which carry
+      # the wire, the endpoint, the key and (for embeddings) the model. A
+      # repository that writes none has no agents and no semantic search, and
+      # hybrid search returns its lexical arm.
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+volumes:
+  substrate-db:
+  substrate-keys:

@@ -1,0 +1,644 @@
+# The data model
+
+Everything a user has lives in one **repository**, and everything in a
+repository is a **record**. A task, a person, a token, a kind declaration:
+all records, all reading and writing as one shape. This page is that shape and
+the rules around it: the changelog underneath, identity, the envelope, kinds and
+references, what a property can hold, traits, and the validation every write
+passes.
+
+## The repository and its changelog
+
+Registering creates a user and, in the same transaction, that user's one
+repository. A repository is:
+
+- an **append-only changelog**: every change, in one strictly sequential order, with
+  values in the payload;
+- the **records**: the fold of that changelog, which is what reads and queries
+  answer from;
+- two side stores: **blobs** (content-addressed bytes) and **sealed** (secret
+  material, wrapped under the substrate's key).
+
+**The changelog is the truth and the records are its fold.** One piece of code turns
+the first into the second, so a live write and a full rebuild take the same
+path and cannot drift. `substratectl repository rebuild` replays the whole
+changelog through that same fold code
+([running a substrate](operations.md#operator-recovery)).
+
+The changelog does not carry the side stores' bytes, so **a backup is changelog plus blobs
+plus sealed, as one unit** — and where blob bytes are configured to live
+outside the database, that unit is two artifacts
+([the blob store](operations.md#the-blob-store)).
+
+Sequence numbers are per repository, gapless, and assigned at commit, so
+commit-visibility order **is** sequence order and a consumer resuming from a
+remembered seq misses nothing. Nothing prunes or compacts today.
+[The changelog and watch](changelog.md) is the consumer's side of this.
+
+Every entry carries a SHA-256 hash chaining to the previous entry's, and
+every repository signs every entry with its own Ed25519 key: an in-place
+edit, a reorder or a splice breaks the chain at the first touched seq, and
+`repository verify` names it. [The chain](changelog.md#the-chain) says
+exactly what that does and does not prove.
+
+## Records and identity
+
+A **record** is one typed thing. Its identity is the pair `(kind, id)`. An id
+is unique per kind, never per repository, so a bare id names nothing: a person
+and a task may both be `9f2k` and stay unrelated. **Always address a record by
+its full identity, on every surface.**
+
+Ids the server mints are 12 characters of lowercase base32. A writer may
+supply its own id on create, which is how an integration composes a stable id
+out of a provider's own key; supplied ids allow a wider character set (RFC 3986
+unreserved plus `:`, `@` and `/`, up to 128 characters). Ids are never derived
+from content and never reused.
+
+Three more words, used precisely on every page:
+
+- A **document** is one serialized YAML item, `---`-separated when there are
+  several.
+- The **envelope** is the four-key document shape every record serializes to:
+  `kind`, `metadata`, `data`, `status`.
+- A **manifest** is an envelope-shaped document written to be applied
+  declaratively: a kind declaration in git, a
+  [bundle](bundles.md)'s install closure, anything `apply -f` takes.
+
+The envelope is the YAML form. It is what [`substratectl get -o yaml`](substratectl.md)
+emits and what `apply` and the batch vocabulary apply consume.
+[REST](api.md) and [GraphQL](graphql-and-search.md) reads return the record
+flat, as one JSON object, not wrapped in an envelope.
+
+## The envelope
+
+Here is a task from the to-do list:
+
+```yaml
+kind: tasks.substrate.reamde.dev/task
+metadata:
+  id: t9                          # omit on create; the server assigns one
+  labels:                         # short, queryable metadata
+    owner/starred: true
+data:
+  properties:
+    name: Buy milk
+    description: the oat kind
+    status: open                  # a state property, see Validation below
+    dueAt: 2026-08-13T09:00:00Z
+  edges:
+    - rel: project
+      to:
+        kind: tasks.substrate.reamde.dev/project
+        id: infra7
+status:                           # server-set, ignored on input
+  version: 4
+  createdAt: "2026-08-04T09:00:00Z"
+  updatedAt: "2026-08-04T09:12:00Z"
+```
+
+Three rules make the envelope predictable:
+
+- **`kind` is the record's kind reference**, and it is the only place the kind
+  appears. Nothing splits it into parts.
+- **`data` carries two keys and no others**, `properties` and `edges`.
+  Everything authored, the built-in `body` and the temporal properties
+  included, lives in `data.properties`, so nothing needs a reserved list to
+  name a property. (`title` sits there too, on a kind that does not derive it
+  from a [`displayTemplate`](vocabulary.md#admission); `task` derives it from
+  `name`, which is why the example above writes that.)
+- **`status` is server-set and ignored on input**, so a document you read,
+  edit, and re-apply means exactly what it looks like: the block you carried
+  along is dropped rather than fought over.
+
+A property is one key under `data.properties`. An edge is one entry under
+`data.edges`, naming its `rel` and its target record. Edge targets are
+written `{kind, id}`, the record reference split into its two parts. A bare
+`{id}` is accepted as shorthand only where the declaration already fixes the
+target kind: the reference resolves within that one kind and nowhere else,
+because ids are unique per kind. A polymorphic edge (`to: any`) always requires
+the full form. Declarations may name their target by bare kind name too
+(`to: project`): a bare name resolves in the declaring authority first, then
+uniquely across all authorities, and a name that stays ambiguous refuses to
+load.
+
+The envelope is the one canonical representation. The flat JSON that the
+[API](api.md#the-canonical-envelope) returns is a lossless view of it: the
+same `properties` and `edges` under `data`, the same server-set fields under
+`status`. Edges are a **list** in the canonical envelope, one entry per target;
+the flat read form groups them by `rel` into a map for convenience, and
+the two convert without loss. Because the mapping round-trips, a document you
+read applies back unchanged, which is what makes `substratectl get -o yaml | substratectl
+apply` a no-op on a record that has not changed.
+
+## Labels and annotations
+
+Opinions about a record never get welded into it. They layer on under
+`metadata`, in two forms:
+
+- **Labels**: short scalar values under a namespaced key
+  (`owner/starred: true`). Indexed, filterable like a property.
+- **Annotations**: arbitrary JSON under the same key convention. Fetched
+  with the record, never filtered on.
+
+The rule of thumb is mechanical: if you need to filter on it, make it a
+label; if it is a blob you only fetch, make it an annotation.
+Writers may only touch their own key namespace.
+
+## Kinds and references
+
+A **kind** is what a record is, and it is named one of two ways:
+
+- **bare** — `task` — when the kind belongs to this repository alone;
+- **authority-qualified** — `tasks.substrate.reamde.dev/task` — when an **authority**
+  publishes it.
+
+An authority is a DNS name. It says who publishes a kind and, more
+importantly, who may change that kind's declaration: shipped vocabulary is the
+substrate's to write, your own bare kinds are yours, and an installed
+bundle's kinds belong to that bundle. The two forms cannot collide,
+because they are different shapes, and within one repository a bare name is
+unique.
+
+A **record reference** writes kind and id together:
+`tasks.substrate.reamde.dev/task/t9` for a qualified kind, `task/t9` for a bare one. That
+is the string form; on REST the same reference is split into path segments
+(`/api/v1/tasks.substrate.reamde.dev/task/t9`), and on GraphQL it travels as two
+arguments.
+
+The shipped vocabulary is split by subsystem, Kubernetes-style, each subsystem
+its own authority: `people.substrate.reamde.dev`, `messaging.substrate.reamde.dev`,
+`calendar.substrate.reamde.dev`, `tasks.substrate.reamde.dev`, and the
+mneme-ported `health`, `fitness`, `routines`, `journal`, `places`, `food`
+and `commerce` under the same domain — each a bundle you
+**import** — and `core.substrate.reamde.dev` for the substrate's own machinery, which is the
+only one a new repository is seeded with. Authorities namespace names; they
+never partition the data: an edge crosses authorities as easily as it stays
+inside one.
+
+A **kind declaration is itself a record**, living in the repository's own changelog
+like everything else, whatever authority it declares into. Your repository was
+seeded with `core.substrate.reamde.dev` when it was created, and everything else — the
+vocabulary above included — arrived as an import you asked for; either way the
+declarations are rows in your repository, not a file the server reads at query
+time. [Vocabulary as records](vocabulary.md) is that whole story.
+
+The to-do list needs two kinds. **`people.substrate.reamde.dev/person` ships built in**,
+one record per human, the target of every "a person" edge in the system:
+
+```yaml
+kind: people.substrate.reamde.dev/person
+metadata:
+  id: 9f2k                        # server-assigned: nothing external names a human
+data:
+  properties:
+    name: Ada Lovelace
+    emails:
+      - ada@example.com
+```
+
+The task kind we declare ourselves. Kinds are manifests: YAML documents,
+versioned and reviewed in git (or installed by a
+[bundle](bundles.md)). A declaration wears the same envelope as data,
+and its `kind` is always a core kind — the meta-model lives in
+`core.substrate.reamde.dev` whatever authority the document declares into:
+
+```yaml
+kind: core.substrate.reamde.dev/kind   # kind declarations are core records
+metadata:
+  id: tasks.substrate.reamde.dev/task        # = <data.authority>/<data.names.singular>
+data:
+  authority: tasks.substrate.reamde.dev      # the authority being declared into
+  names:
+    singular: task
+    plural: tasks
+  properties:
+    description:
+      type: markdown
+    url:
+      type: url
+    dueAt:
+      type: datetime
+    status:
+      type: state                 # a state machine, declared in place
+      states:
+        - proposed
+        - open
+        - done
+        - abandoned
+      initial: open
+      transitions:
+        - from: proposed
+          to: open
+        - from: proposed
+          to: abandoned
+        - from: open
+          to: done
+          stamps:
+            completedAt: now
+        - from: done
+          to: open
+  edges:
+    project:
+      to: project
+    source:
+      to: any                     # the message, mail, or issue the task came from
+```
+
+A declaration record's id **is** a kind reference, which is the one place a
+`/` and a dot are legal in an id. Drop the `authority:` line and the two
+qualified names, and the same document declares a bare `task` kind that is
+yours alone.
+
+Every property here names a declared property type (`markdown`, `url`,
+`datetime`, `state`), covered next.
+
+(The shipped task kind declares `dueAt` in one line through a shared
+[trait](#traits) instead of the plain `datetime` shown here.)
+
+## Property types
+
+Every property declares a type. The type decides what a write must look like
+to be accepted and how a filter compares the value. The operator set follows
+one rule rather than a per-type table: `secret` and `digest` refuse filtering
+entirely, `reference` takes `eq`, `in`, `contains` and `exists`, and every
+other type takes the full grammar (`eq`, `gt`, `gte`, `lt`, `lte`, `in`,
+`prefix`, `contains`, `exists`), compared as its declared type. Nothing else
+about a property is special; `title` and `description` are declared and
+written identically.
+
+| Property type      | Validation / meaning                                        |
+| ------------------ | ----------------------------------------------------------- |
+| `string`           | short, single-line                                          |
+| `text`             | long-form prose                                             |
+| `markdown`         | `text` renderers treat as Markdown                          |
+| `int`, `float`     | numbers, optional `min`/`max`; an `int` is a safe integer, refused past 2^53 - 1 in magnitude because JSON rides float64 |
+| `decimal`          | an exact decimal, written as a string (`"19.99"`); a bare JSON number is refused because it may already be rounded |
+| `bool`             | true/false                                                  |
+| `datetime`, `date` | RFC 3339 instants / civil dates                             |
+| `duration`         | ISO 8601 without years/months (`PT47M12S`, `P2DT3H`, `P1W`); a day is exactly 24h, and the stored form is one canonical decomposition |
+| `email`            | refined `string`, RFC 5322 mailbox                          |
+| `url`              | refined `string`, absolute URL                              |
+| `phone`            | refined `string`, E.164 normalized                          |
+| `timezone`         | IANA zone name                                              |
+| `recurrence`       | RFC 5545 RRULE string                                       |
+| `enum`             | one of declared `values`                                    |
+| `state`            | a state machine: `states`, `initial`, `transitions`, stamps |
+| `secret`           | a credential: written like a string, read back redacted, stored in the sealed store |
+| `digest`           | a server-minted SHA-256 comparator, redacted like a secret  |
+| `blobref`          | names stored bytes by digest                                |
+| `object`           | inline `fields:` of scalar types, one level                 |
+| `reference`        | a typed pointer at another record: `<kind>/<id>`            |
+| `json`             | escape hatch: a schemaless blob                             |
+
+Our to-do list already uses four: the task's `description` is `markdown`,
+its `url` is a `url`, `dueAt` is a `datetime`, and `status` is a `state`.
+Every property may also be declared `repeated: true`, which holds a list of
+its type and filters with `contains`. The built-in `person` uses it for
+addresses:
+
+```yaml
+emails:
+  type: email
+  repeated: true
+```
+
+**Enums.** An `enum` accepts one of a declared list of `values`. Each value
+is either a bare string or a `{value, label}` pair, where the optional label
+is what a client renders in a picker while the value is what is stored and
+filtered:
+
+```yaml
+kind:
+  type: enum
+  values:
+    - value: direct
+      label: Direct message
+    - value: group
+      label: Group chat
+    - value: channel
+      label: Channel
+```
+
+Validation is on the value alone, so a bare-string list stays valid, and an
+empty label leaves the client to humanize the value. Declaration order is
+render order.
+
+**Secrets.** A `secret` property stores a credential. Writes take a string
+like any other property, but the material never lands in the record: the
+engine moves it into the sealed store (encrypted, AES-256-GCM under the
+deployment's credential key) and the record and the changelog carry only an
+opaque ref, so rotation deletes the old material instead of retiring it into
+the immutable changelog. Every read, whatever the surface, returns the sentinel
+`<redacted>`. Applying a document carrying the sentinel back leaves the
+stored value alone, so a read-edit-apply round trip never wipes a
+credential. A secret offers no filter operators and cannot be ordered by
+(comparing against a redacted value would reconstruct it one probe at a
+time), never indexes into [search](graphql-and-search.md#search), never
+renders into a title, and a [record mapping](projection.md) may never read
+one: a secret never leaves its record.
+
+A `digest` shares the redaction but not the indirection, because the engine
+itself must compare it in SQL: a one-way SHA-256 the server minted, stored
+as the value. The `core.substrate.reamde.dev/token` kind stores its hash
+this way ([users and tokens](auth.md)).
+
+**Objects.** An `object` property declares its fields inline. This is how an
+integration's kinds mirror what their provider actually sends. In the GitHub
+[integration](bundles-catalog.md#github), issues carry milestones in
+GitHub's own shape:
+
+```yaml
+milestone:
+  type: object
+  fields:
+    name: string
+    number: int
+    state: string
+    dueOn: datetime
+```
+
+A field is a scalar, a reference or another object, and it carries its own
+`repeated:`/`keyed:` container. Nesting is bounded: a kind's own property is
+level 1 and a field may sit at level 4 at most, so the guards that refuse a
+narrowing declaration change can walk the whole shape. `json` is still the only
+escape hatch, and it stays reserved for payloads whose shape we do not own —
+a `secret`, a `digest`, a `blobref` and a state machine are each a whole
+property and never a field.
+
+`repeated: true` over an object holds a list of objects. Object properties
+validate recursively on write and stay out of the filter grammar until a
+consumer needs them.
+
+**Keyed maps.** `keyed: true` is `repeated:`'s twin: the value is a map whose
+KEYS are data and whose every value follows the rest of the declaration —
+`{type: int, keyed: true}` is a map of ints, and a keyed object is a map of
+that object. An optional `keyPattern:` is the contract the keys hold to,
+`camel` (a property-name key) or `kindRef` (a bare or qualified kind
+reference); absent, any non-empty key is admitted. A declaration is keyed or
+repeated, never both, and a map whose values are themselves a map is not
+declarable — flatten it, or make the inner level a repeated list of variants.
+Like objects, keyed maps stay out of search and the filter grammar.
+
+**References.** A `reference` is a typed pointer stored as a property value:
+one record **path**, `<kind>/<id>`, which is data rather than a graph edge.
+Reach for it where a declaration field needs to **name** another record, like a
+trigger's `callable`:
+
+```yaml
+callable:
+  type: reference
+  kind: any
+```
+
+The **pin** is `kind:`, and it says which kind's records this property names —
+`kind: any` (and an absent pin) leaves it unconstrained, and then the value must
+carry an explicit kind. The word is `kind:` and not `to:` on purpose: `to:`
+belongs to the edge, where it names the far end of a traversable link, while a
+reference is data naming a record, and which kind's records it names is exactly
+what a client needs to offer a picker. A reference still spelling `to:` is
+refused naming the pin.
+
+A value is ONE FLAT STRING, the referent's path:
+`core.substrate.reamde.dev/llmprovider/claude`, or `task/abc123` for a
+repository-local kind. Against a concrete pin a bare record id is accepted as
+the authored short form and canonicalized to the full path on write, so
+`provider: default` stores as
+`core.substrate.reamde.dev/llmprovider/default`; unpinned, a bare id names no
+kind and is refused. A path that contradicts its pin is refused naming both
+ends.
+
+Splitting a path back into its two halves needs no registry, because an
+authority always carries a dot and a kind name never does: if the first segment
+has a dot the kind is the first two segments, otherwise it is the first alone,
+and the id is **everything after the kind** — slashes included, since a
+declaration record's id is itself a kind reference
+(`core.substrate.reamde.dev/kind/tasks.substrate.reamde.dev/task` names one
+record).
+
+Validation checks the shape and that the referent
+**kind** exists; the referent **record** need not exist at write time, because a
+reference is a pointer, not an edge. `repeated: true` holds a list of
+references, and a reference is admitted inside an object or a keyed map at any
+declared depth. The [console](console.md) renders a reference as a link to the
+referent's detail page.
+
+A reference may own. `ownerRef: true` says the referent OWNS this record, so
+collecting the referent tombstones everything that names it, exactly as an
+`ownerRef` edge does. It is declarable only on a kind's own single-valued
+reference pinned at one kind (`kind:`) or at one trait (`trait:`): a repeated
+pointer names no single owner, and an unpinned one cannot be enumerated, so the
+owner could not see what deleting it would take. A trait pin is enumerable
+because the kinds implementing a trait are a fixed set, which is what lets a
+provider-agnostic kind own any account: the mirror kinds pin their bundle's own
+`account` kind, and `calendar`, `conversation` and `emailthread` pin the
+`accountconfig` trait every account kind implements
+([decision record 0034](decisions/0034-a-reference-may-pin-a-trait-not-only-a-kind.md)).
+
+A reference is not an edge, and which to reach for is
+[decision record 0032](decisions/0032-an-owner-pointer-may-be-a-reference-and-a-mirror-account-is-one.md).
+Both are named, directed pointers, both answer
+[incoming views](api.md#rest-resources), and both take `ownerRef`. Four things
+live only on the edge: the link's own properties, its part in
+[record mapping](projection.md) subject resolution, `link`/`unlink` writing it
+without writing the record, and a merge repointing it. A reference is a value
+in `data.properties`, so it travels in the change delta, round-trips through
+`get -o yaml | apply -f` and filters as a scalar. Use an edge when the LINK is
+a thing; use a reference when the pointer is part of what the record is.
+
+**Blob references.** A `blobref` names stored bytes by their digest. The bytes
+live in the repository's content-addressed blob store
+(`PUT /api/v1/blobs`, `GET /api/v1/blobs/{digest}`), and their metadata is an
+ordinary `core.substrate.reamde.dev/blob` record whose id **is** the digest, so the same
+bytes always mint the same blob. A read resolves the ref to
+`{digest, name, mimeType, size, status}`, never to the bytes inline. The
+manifest is always a record in Postgres; where the BYTES sit is an operator's
+choice of backend ([the blob store](operations.md#the-blob-store)), and nothing
+on the wire changes with it.
+
+A blob's `name` and `mimeType` are both **optional and descriptive**. The
+upload says them — the name as `?name=` or a `Content-Disposition` filename,
+the type as the `Content-Type` header — and neither takes part in dedup,
+because the digest is the identity: the same bytes uploaded again under
+another name are the same blob, still carrying the first name. A name is a
+filename, never a path; one with a separator in it is refused. The read hands
+both back, as `Content-Type` and a `Content-Disposition` filename.
+
+**Your own property types.** A custom property type is a **refinement** of a
+base type plus validations, declared as a `propertytype` manifest and local to
+its authority. A library authority would define one for ISBNs like this:
+
+```yaml
+kind: core.substrate.reamde.dev/propertytype
+metadata:
+  id: library.substrate.reamde.dev/isbn
+data:
+  authority: library.substrate.reamde.dev
+  description: "ISBN-10 or ISBN-13, normalized and hyphen-free"
+  base: string
+  pattern: "^(97[89])?[0-9]{9}[0-9X]$"
+```
+
+Because the declaration is a record, clients can query what `isbn`
+validates.
+
+**Search coverage.** Full-text search covers the title and every string-family
+property by default; a property may additionally declare `embed: true` to opt
+into the semantic pipeline. Both are covered in
+[GraphQL and search](graphql-and-search.md#search).
+
+## Traits
+
+Some properties mean the same thing on every kind that carries them:
+"when does this sit on the timeline" is one question whether the record is a
+calendar event, an email, or a task. A **trait** declares such a set of
+properties once, as a `trait` manifest, and any kind binds it with one line.
+Binding gives the kind the trait's properties, their indexes, and a shared
+GraphQL interface.
+
+The one worked example is `temporal`, shipped in core:
+
+```yaml
+kind: core.substrate.reamde.dev/trait
+metadata:
+  id: core.substrate.reamde.dev/temporal
+data:
+  authority: core.substrate.reamde.dev
+  oneOf:
+    - name: point
+      properties:
+        at: datetime
+    - name: range
+      properties:
+        at: datetime
+        endsAt: datetime
+```
+
+`oneOf` is an ordered **list**, and each variant names itself: a `point` in
+time, or a `range` with an end. A variant's `properties` is a map from name to
+datatype, exactly as a plain trait's is; the variants themselves are a list
+because two data-keyed levels in a row are not declarable: a path into them
+would not say which level it addressed.
+A calendar event spans time, so its kind binds the range variant under
+`traits:`:
+
+```yaml
+traits:
+  - temporal(range)
+```
+
+and with that one line the kind carries `at` and `endsAt`, indexed, and joins
+the `Temporal` GraphQL interface, so "everything on the timeline this week,
+whatever its kind" is one query.
+
+A binding may also rename where the trait's property lands. A task's moment
+on the timeline is its due date, so the shipped task kind binds:
+
+```yaml
+traits:
+  - "temporal(point: dueAt)"
+```
+
+which is the point variant with its `at` property carried under the name
+`dueAt`. This is how the `dueAt` shown earlier as a plain `datetime` is
+really declared: one line instead of a property block, and the task still
+answers every `Temporal` query. (Temporal properties are the substrate's one
+"hot" trait: they map onto dedicated storage columns, which is why the trait
+lives in core.)
+
+**Bundle traits.** A few traits are more than shared properties: the host
+recognizes them by identity and builds behavior on top. These are how a
+[bundle](bundles.md) declares the pieces the substrate's OAuth
+facility and lifecycle machinery need to see. Two ship in core:
+
+- **`accountconfig`** is a **Connection** kind. Binding it gives the kind
+  `tokenRef` (a secret), `tokenStatus`, and `grantedScopes` (a plain string
+  in the trait; the provider kinds redeclare it `repeated`), the properties
+  the OAuth facility owns and writes as a provider account connects and
+  syncs.
+- **`oauth2`** carries the OAuth client credentials, `clientId` and a
+  secret-typed `clientSecret`, for a bundle that speaks OAuth.
+
+Binding one is the same single line as `temporal`, without a variant. A
+provider account kind declares:
+
+```yaml
+traits:
+  - accountconfig
+```
+
+Because implementing a trait is queryable, a client can page every record of
+a trait (`GET …/core.substrate.reamde.dev/trait/{id}/records`), which is what the
+console's connections view over `accountconfig` accounts is.
+[Bundles](bundles.md) puts these three interfaces to work.
+
+## Validation and state machines
+
+The substrate has no verb endpoints: no "complete", no "accept", no "close".
+Every behavior is a declaration checked on write.
+
+Properties are validated on every write against the kind's declaration, and
+unknown ones are rejected: a write naming a property the kind does not declare
+fails whole, with the error naming the property. Whatever a property's type,
+it is filterable exactly as declared (**filterable, indexed, and declared are
+the same set**), so you cannot write a slow query, only extend the vocabulary.
+(Vocabulary documents pass through admission of their own;
+[vocabulary as records](vocabulary.md) covers that side.)
+
+A `patch` removes a property by naming it with a `null` value, which is why a
+stored property never holds `null`: a null always means delete. A property's
+value replaces whole, and the [API page](api.md#the-canonical-envelope) pins
+the rest of the patch rules (merge depth, status codes, strict decoding).
+
+A `state` property declares a state machine in place: its `states`, its
+`initial` state, and its `transitions`, as the task's `status` above shows.
+The state property is the entire behavioral seam. Completing a task is a
+`patch` setting `status: done`; the declaration checks the transition is
+legal and stamps `completedAt` for you. Illegal moves are rejected, so a
+state can never be corrupted by an eager writer. The rules, each one
+mechanical:
+
+- **Creations are born in the declared `initial` state.** A creating write
+  may name any declared state instead (an integration mirroring a provider's
+  already-done item starts it there); an undeclared state name is refused.
+- **Transitions travel only as `patch`.** A `put` that would move a state is
+  refused ("patch does transitions"), so re-applying a document you read can
+  never accidentally complete a task.
+- **A patch naming the current state is a no-op**, never an illegal
+  transition. This is what lets a [function](functions.md) re-assert `done`
+  on every delivery without churning: the re-assertion appends no changelog entry.
+- **Stamps record the moment of a transition.** `completedAt: now` writes the
+  transition time into a datetime property that the stamp itself declares; a
+  stamp name may not collide with a declared property.
+- **Transitions carry no guards**: any actor may perform any declared
+  transition. What a transition may additionally do is declared too: an
+  `onEnter` effect runs in the same transaction, which is how
+  [accepting a merge request](projection.md#merge-requests) performs the
+  merge.
+- **States are never recomputed.** A state moves through its declared
+  transitions or not at all, so no amount of [syncing](projection.md) can
+  quietly complete a task.
+- **A state cannot be removed out from under its records.** Re-declaring the
+  machine without a state some record still occupies is refused with the
+  count, like every narrowing vocabulary change
+  ([vocabulary evolution](vocabulary.md#vocabulary-evolution-and-the-dialect-contract)).
+
+## The server-owned status
+
+The envelope's `status` block is server-set and ignored on input:
+`version`, `createdAt`, `updatedAt`, `deletedAt` and `finalizers` on a
+tombstone, `formerIds` after a merge, and per-property provenance
+([managed properties](projection.md#managed-properties)). Two consequences:
+
+- A document you `get`, edit, and `apply` back means exactly what it looks
+  like; the `status` you carried along is ignored.
+- **Optimistic concurrency** is one field: a write may assert
+  `metadata.ifVersion` with the version it read, and a mismatch is a
+  conflict, so the caller re-reads and retries instead of overwriting a write
+  it never saw.
+
+Refused writes come back as one error shape with one code each: `validation`
+for a rejected property, `conflict` for a version mismatch, `guard` for an
+illegal transition. [The API](api.md#errors) has the full table.
+
+Next: [vocabulary as records](vocabulary.md), how these declarations reach the
+repository and evolve without breaking the data underneath them.
